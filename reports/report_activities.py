@@ -5,11 +5,15 @@ import csv
 import os.path
 import sys
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
+
+
+REPORT_FONT_FAMILY = "DejaVuSans"
 
 
 """
@@ -218,6 +222,15 @@ def extract_confidence_updates(
     )
 
 
+def create_report_pdf() -> FPDF:
+    """Use bundled Unicode fonts for every report, independent of the working directory."""
+    font_dir = Path(__file__).resolve().parent / "fonts"
+    pdf = FPDF()
+    pdf.add_font(REPORT_FONT_FAMILY, fname=font_dir / "DejaVuSans.ttf")
+    pdf.add_font(REPORT_FONT_FAMILY, style="B", fname=font_dir / "DejaVuSans-Bold.ttf")
+    return pdf
+
+
 def write_confidence_reports(
     output_dir: str,
     confidence_updates: list[dict],
@@ -244,9 +257,9 @@ def write_confidence_reports(
         "is_deleted",
     ]
 
-    pdf = FPDF()
+    pdf = create_report_pdf()
     pdf.add_page()
-    pdf.set_font("helvetica", style="B", size=16)
+    pdf.set_font(REPORT_FONT_FAMILY, style="B", size=16)
     pdf.multi_cell(
         0,
         7,
@@ -254,7 +267,7 @@ def write_confidence_reports(
         new_x=XPos.LMARGIN,
         new_y=YPos.NEXT,
     )
-    pdf.set_font("helvetica", size=12)
+    pdf.set_font(REPORT_FONT_FAMILY, size=12)
 
     if not confidence_updates:
         pdf.multi_cell(
@@ -388,20 +401,20 @@ def generate_report(
     )
 
     # Create the PDF with all the data updates - full report
-    pdf = FPDF()
+    pdf = create_report_pdf()
     pdf.add_page()
-    pdf.set_font("helvetica", style="B", size=16)
+    pdf.set_font(REPORT_FONT_FAMILY, style="B", size=16)
     pdf.multi_cell(0, 7, f"Data updates from {date_cutoff} to {current_date}\n")
-    pdf.set_font("helvetica", size=12)
+    pdf.set_font(REPORT_FONT_FAMILY, size=12)
 
     # Create the PDF with only the record data updates - minimal report
-    pdf_minimal = FPDF()
+    pdf_minimal = create_report_pdf()
     pdf_minimal.add_page()
-    pdf_minimal.set_font("helvetica", style="B", size=16)
+    pdf_minimal.set_font(REPORT_FONT_FAMILY, style="B", size=16)
     pdf_minimal.multi_cell(
         0, 7, f"Data updates from {date_cutoff} to {current_date}\n"
     )
-    pdf_minimal.set_font("helvetica", size=12)
+    pdf_minimal.set_font(REPORT_FONT_FAMILY, size=12)
 
     for g2p_id, list_logs in activity_logs_by_record.items():
         pdf.set_text_color(0, 0, 255)
