@@ -18,7 +18,6 @@ from google import genai
 from google.genai.types import HttpOptions
 from google.oauth2 import service_account
 from mechanism_evidence import (
-    SCHEMA_VERSION,
     RelevanceResponse,
     classify_evidence,
     prepare_extraction,
@@ -92,12 +91,11 @@ def run_process(args):
     if "model" not in config:
         config["model"] = "gemini-2.5-flash" # default model
 
-    # Fail before fetching vocabulary or calling Gemini if the output uses the old schema.
-    load_existing_pmids(args.output, {"schema_version": SCHEMA_VERSION})
-    vocabulary, provenance = prepare_extraction(
+    # Validate existing records before fetching vocabulary or calling Gemini.
+    existing_pmids = load_existing_pmids(args.output, config["model"])
+    vocabulary, _ = prepare_extraction(
         args.output, config["model"], getattr(args, "evidence_vocabulary", None),
     )
-    existing_pmids = load_existing_pmids(args.output, provenance)
     credentials = load_json_key(config["key_file"])
 
     client = genai.Client(
@@ -128,7 +126,7 @@ def run_process(args):
                     "pmid": pmid,
                     "results": [],
                     "status": None,
-                    "extraction_metadata": provenance.copy(),
+                    "ai_model": config["model"],
                 }
 
     try:
@@ -183,7 +181,7 @@ def load_json_key(key_file):
     return credentials
 
 
-def load_existing_pmids(output_path: Path, expected_metadata: dict | None = None) -> set[str]:
+def load_existing_pmids(output_path: Path, expected_model: str | None = None) -> set[str]:
     if not output_path.exists() or output_path.stat().st_size == 0:
         return set()
 
@@ -199,12 +197,11 @@ def load_existing_pmids(output_path: Path, expected_metadata: dict | None = None
     if not isinstance(data, list):
         raise SystemExit(f"Existing output file must contain a JSON list: {output_path}")
 
-    if expected_metadata is not None:
+    if expected_model is not None:
         for item in data:
-            metadata = item.get("extraction_metadata") if isinstance(item, dict) else None
-            if not isinstance(metadata, dict) or any(metadata.get(key) != value for key, value in expected_metadata.items()):
+            if not isinstance(item, dict) or item.get("ai_model") != expected_model:
                 raise SystemExit(
-                    f"Existing output uses a different extraction schema or settings: {output_path}. "
+                    f"Existing output has a missing or different ai_model: {output_path}. "
                     "Use a new --output file to reprocess these PMIDs."
                 )
 
@@ -335,11 +332,20 @@ article. If unavailable, vague (e.g. "several families"), or only stated for the
 paper more generally rather than this association, set to null.
 - number_of_affected_individuals: the explicit number of affected individuals \
 reported for the specified gene-disease association in the current publication. \
-Only extract a numeric count if it is directly stated in the provided text and \
-clearly tied to this specific gene-disease association. Do not infer by counting \
-cases, pedigrees, or variants, and do not use counts reported only in previous \
-studies. If unavailable, vague (e.g. "multiple affected individuals"), or only \
-stated for the paper more generally rather than this association, set to null.
+Count all clinically affected individuals explicitly reported in the relevant \
+disease-specific cohort studied for this gene-disease association, including \
+individuals in whom no genetic alteration was identified. Do not restrict this \
+count to variant-positive patients or patients included in functional experiments. \
+When both the total affected cohort count and a variant-positive subset count \
+are reported, use the total affected cohort count. Only extract a numeric count \
+if it is directly stated in the provided text and clearly tied to this specific \
+gene-disease association. Do not calculate totals by adding subgroup counts. \
+Do not infer by counting cases, pedigrees, or variants, and do not use counts \
+reported only in previous studies. If unavailable, vague (e.g. "multiple affected \
+individuals"), or only stated for the paper more generally rather than this \
+association, set to null. \
+Example: "We analysed 16 RTS patients. One had a microdeletion and five had \
+mutations." Return number_of_affected_individuals: 16.
 - comment: a brief extractive justification that explicitly supports the extracted \
 mechanism for the specified gene-disease association. \
 The comment must only use wording present in the provided text or be a minimal paraphrase. \
