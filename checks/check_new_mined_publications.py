@@ -128,6 +128,9 @@ def read_database_config(path: Path) -> dict:
     missing = [key for key in required if key not in section]
     if missing:
         raise ValueError("Missing database settings: " + ", ".join(missing))
+    empty = [key for key in required if not section[key].strip()]
+    if empty:
+        raise ValueError("Empty database settings: " + ", ".join(empty))
     try:
         port = section.getint("port")
     except ValueError:
