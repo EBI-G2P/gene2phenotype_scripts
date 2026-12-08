@@ -18,6 +18,7 @@ from pathlib import Path
 allelic_requirement = {
     "biallelic_autosomal": "HP:0000007",
     "monoallelic_autosomal": "HP:0000006",
+    "monoallelic_X": "HP:0001417",
     "monoallelic_X_hemizygous": "HP:0001417",
     "monoallelic_Y_hemizygous": "HP:0001450",
     "monoallelic_X_heterozygous": "HP:0001417",
@@ -38,6 +39,29 @@ submitter_name = "G2P"
 gencc_export_url = (
     "https://thegencc.org/download/action/submissions-export-xlsx?format=new"
 )
+
+
+def normalize_disease_id(disease_id: Optional[str]) -> str:
+    """Use the same disease CURIE format for comparison and submission."""
+    disease_id = (disease_id or "").strip()
+    return "OMIM:" + disease_id if disease_id.isdigit() else disease_id
+
+
+def get_submission_issue(record: dict, disease_id: str) -> Optional[str]:
+    """Check whether the current G2P record can be published."""
+    if not disease_id:
+        return "Missing disease ID"
+    if record["allelic requirement"] not in allelic_requirement:
+        return f"Unsupported allelic requirement '{record['allelic requirement']}'"
+    if not record["hgnc id"].strip():
+        return "Missing HGNC ID"
+    if record["confidence"] not in confidence_category:
+        return f"Unsupported confidence '{record['confidence']}'"
+    try:
+        datetime.fromisoformat(record["date of last review"])
+    except (TypeError, ValueError):
+        return f"Invalid date of last review '{record['date of last review']}'"
+    return None
 
 
 def fetch_g2p_records(data: dict[str, Any]) -> list:
@@ -144,45 +168,41 @@ def write_to_the_GenCC_file(
                 continue
 
             g2p_id = record["g2p id"]
-            hgnc_id = "HGNC:" + record["hgnc id"]
             hgnc_symbol = record["gene symbol"]
 
-            if "disease id" in record:
-                disease_id = record["disease id"]
+            if action == "R":
+                # Republish must retain the identity of the referenced SGC ID.
+                hgnc_id = record["submitted_as_hgnc_id"]
+                disease_id = record["submitted_as_disease_id"]
+                moi_id = record["submitted_as_moi_id"]
+                moi_name = (
+                    record.get("submitted_as_moi_name") or record["allelic requirement"]
+                )
             else:
-                disease_id = record["disease mim"] or record["disease MONDO"]
+                hgnc_id = "HGNC:" + record["hgnc id"]
+                disease_id = record.get(
+                    "disease id",
+                    normalize_disease_id(record["disease MONDO"])
+                    or normalize_disease_id(record["disease mim"]),
+                )
+                if exceptions_dict and g2p_id in exceptions_dict:
+                    rule = exceptions_dict[g2p_id].strip()
+                    if rule == "not submit":
+                        issues_with_record[g2p_id] = "Excluded by exception rule"
+                        continue
+                    elif rule.startswith(("MONDO", "OMIM")):
+                        disease_id = rule
+                disease_id = normalize_disease_id(disease_id)
+                moi_id = allelic_requirement.get(record["allelic requirement"])
+                moi_name = record["allelic requirement"]
 
-            # Check exceptions for the record
-            # This is going to be used by new submissions (not by existing submissions)
-            if exceptions_dict and g2p_id in exceptions_dict:
-                rule = exceptions_dict[g2p_id]
-                if rule == "not submit":
-                    issues_with_record[g2p_id] = "Excluded by exception rule"
-                    continue
-                elif rule.startswith("MONDO"):
-                    disease_id = rule
-                elif rule.startswith("OMIM"):
-                    disease_id = rule
-
-            # We cannot submit records without disease ID
-            if disease_id is None or disease_id == "":
-                issues_with_record[g2p_id] = "Missing disease ID"
+            issue = get_submission_issue(record, disease_id)
+            if issue:
+                issues_with_record[g2p_id] = issue
                 continue
-
-            if disease_id.isdigit():
-                disease_id = "OMIM:" + disease_id
 
             disease_name = record["disease name"]
 
-            if record["allelic requirement"] in allelic_requirement:
-                moi_id = allelic_requirement[record["allelic requirement"]]
-            else:
-                issues_with_record[g2p_id] = (
-                    f"Unsupported allelic requirement '{record['allelic requirement']}'"
-                )
-                continue
-
-            moi_name = record["allelic requirement"]
             classification_id = confidence_category[record["confidence"]]
             classification_name = record["confidence"]
             dt = datetime.fromisoformat(record["date of last review"])
@@ -277,7 +297,7 @@ def handle_existing_submission(
     output_file_updated: Path,
     output_file_issues: Path,
     output_file_deleted: Path,
-    gencc_g2p_data: Path,
+    gencc_g2p_data: dict,
 ) -> Tuple[Path, Path, Path]:
     """
     Method to generate the files for a new submission to GenCC.
@@ -291,7 +311,7 @@ def handle_existing_submission(
         output_file_updated (Path): Output text file where the updated records will be written into
         output_file_issues (Path): Output text file where the records with issues will be written into
         output_file_deleted (Path): Output text file where the records that have been deleted in G2P will be written into
-        gencc_g2p_data (Path): Latest GenCC data
+        gencc_g2p_data (dict): Latest GenCC data keyed by G2P ID
     """
     records_to_submit = []
     records_to_update = []
@@ -306,23 +326,41 @@ def handle_existing_submission(
     #  - delete (U=unpublish)
     #  - no action
     for g2p_record in latest_g2p_data:
+        g2p_record = g2p_record.copy()
         g2p_id = g2p_record["g2p id"]
-        g2p_mondo_id = g2p_record["disease MONDO"].strip()
-        g2p_omim_id = g2p_record["disease mim"].strip()
+        gencc_row = gencc_g2p_data.get(g2p_id)
+        g2p_ids_live.add(g2p_id)
+        g2p_mondo_id = normalize_disease_id(g2p_record["disease MONDO"])
+        g2p_omim_id = normalize_disease_id(g2p_record["disease mim"])
+        disease_override = None
 
         # Check exceptions for the record
         if g2p_id in exceptions_dict:
-            rule = exceptions_dict[g2p_id]
+            rule = exceptions_dict[g2p_id].strip()
             if rule == "not submit":
                 records_with_issues.append(f"{g2p_id}\texcluded by exception rule")
+                if gencc_row:
+                    records_to_delete.append({"sgc_id": gencc_row["sgc_id"], "action": "U"})
                 continue
             elif rule.startswith("MONDO"):
                 g2p_mondo_id = rule
-                # Define the disease id to be submitted
-                g2p_record["disease id"] = g2p_mondo_id
+                disease_override = g2p_mondo_id
             elif rule.startswith("OMIM"):
                 g2p_omim_id = rule
-                g2p_record["disease id"] = g2p_omim_id
+                disease_override = g2p_omim_id
+
+        old_disease_id = (
+            normalize_disease_id(gencc_row["submitted_as_disease_id"])
+            if gencc_row else ""
+        )
+        if disease_override:
+            disease_id = disease_override
+        elif old_disease_id and old_disease_id in (g2p_omim_id, g2p_mondo_id):
+            # Keep the submitted namespace when either G2P ID still matches.
+            disease_id = old_disease_id
+        else:
+            disease_id = g2p_mondo_id or g2p_omim_id
+        g2p_record["disease id"] = disease_id
 
         # Keep track of unique records: gene + genotype + disease id (Mondo id) + mechanism
         key_by_mondo = f"{g2p_record['gene symbol']}---{g2p_mondo_id}---{g2p_record['allelic requirement']}---{g2p_record['molecular mechanism']}"
@@ -334,43 +372,47 @@ def handle_existing_submission(
         else:
             duplicated_records[key_by_mondo] = g2p_id
 
-        # Save the G2P IDs to use later
-        g2p_ids_live.add(g2p_id)
+        issue = get_submission_issue(g2p_record, disease_id)
+        if issue:
+            records_with_issues.append(f"{g2p_id}\t{issue}")
+            if gencc_row:
+                records_to_delete.append({"sgc_id": gencc_row["sgc_id"], "action": "U"})
+            continue
 
         # Action: submit (N=new)
-        if g2p_id not in gencc_g2p_data.keys():
-            # We can only submit if the record has Mondo or OMIM ID
-            # This check is done by method write_to_the_GenCC_file()
+        if gencc_row is None:
             g2p_record["action"] = "N"
             g2p_record["sgc_id"] = None
             records_to_submit.append(g2p_record)
         else:
-            gencc_row = gencc_g2p_data[g2p_id]
             old_confidence = gencc_row["classification_title"].lower().replace(" evidence", "")
-            old_submitted_disease_id = gencc_row["submitted_as_disease_id"].replace(
-                "OMIM:", ""
-            )  # not sure we submitted this one
-            old_mondo_id = gencc_row["disease_curie"]
-            old_omim_id = gencc_row["disease_original_curie"].replace("OMIM:", "")
+            moi_id = allelic_requirement[g2p_record["allelic requirement"]]
 
-            # Action: resubmit (R=republish)
             if (
-                (g2p_omim_id or g2p_mondo_id)
-                and (
-                    old_submitted_disease_id != g2p_omim_id
-                    and old_submitted_disease_id != g2p_mondo_id
-                )
-            ) or old_confidence != g2p_record["confidence"]:
+                disease_id != old_disease_id
+                or moi_id != gencc_row["submitted_as_moi_id"]
+            ):
+                # Identity changes require removing the old assertion and publishing anew.
+                records_to_delete.append({"sgc_id": gencc_row["sgc_id"], "action": "U"})
+                g2p_record["action"] = "N"
+                g2p_record["sgc_id"] = None
+                records_to_submit.append(g2p_record)
+            elif old_confidence != g2p_record["confidence"]:
                 g2p_record["action"] = "R"
                 g2p_record["sgc_id"] = gencc_row["sgc_id"]
+                for field in (
+                    "submitted_as_hgnc_id", "submitted_as_disease_id",
+                    "submitted_as_moi_id", "submitted_as_moi_name",
+                ):
+                    g2p_record[field] = gencc_row[field]
                 records_to_update.append(g2p_record)
 
     for g2p_id in gencc_g2p_data:
         # Action: delete (U=unpublish)
         if g2p_id not in g2p_ids_live:
-            gencc_record = gencc_g2p_data[g2p_id]
-            gencc_record["action"] = "U"
-            records_to_delete.append(gencc_record)
+            records_to_delete.append(
+                {"sgc_id": gencc_g2p_data[g2p_id]["sgc_id"], "action": "U"}
+            )
 
     # Write the new G2P records to submit to the GenCC file
     outfile = write_to_the_GenCC_file(
@@ -487,6 +529,12 @@ def main():
     )
     args = ap.parse_args()
 
+    if args.exceptions_file and not os.path.isfile(args.exceptions_file):
+        ap.error(
+            f"Invalid exceptions file '{args.exceptions_file}': "
+            "expected an existing regular file"
+        )
+
     db_config = read_from_config_file(args.config_file)
 
     # Prepare output directory
@@ -513,7 +561,7 @@ def main():
     print("Getting G2P records from the API... done")
 
     exceptions_dict = {}
-    if args.exceptions_file and os.path.isfile(args.exceptions_file):
+    if args.exceptions_file:
         print(f"\nGetting exceptions from file {args.exceptions_file}...")
         exceptions_dict = read_exceptions_file(args.exceptions_file)
         print(f"Getting exceptions from file {args.exceptions_file}... done")
