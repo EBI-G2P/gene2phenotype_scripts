@@ -181,7 +181,9 @@ def write_to_the_GenCC_file(
             else:
                 hgnc_id = "HGNC:" + record["hgnc id"]
                 disease_id = record.get(
-                    "disease id", record["disease mim"] or record["disease MONDO"]
+                    "disease id",
+                    normalize_disease_id(record["disease MONDO"])
+                    or normalize_disease_id(record["disease mim"]),
                 )
                 if exceptions_dict and g2p_id in exceptions_dict:
                     rule = exceptions_dict[g2p_id].strip()
@@ -357,7 +359,7 @@ def handle_existing_submission(
             # Keep the submitted namespace when either G2P ID still matches.
             disease_id = old_disease_id
         else:
-            disease_id = g2p_omim_id or g2p_mondo_id
+            disease_id = g2p_mondo_id or g2p_omim_id
         g2p_record["disease id"] = disease_id
 
         # Keep track of unique records: gene + genotype + disease id (Mondo id) + mechanism
