@@ -18,6 +18,7 @@ from pathlib import Path
 allelic_requirement = {
     "biallelic_autosomal": "HP:0000007",
     "monoallelic_autosomal": "HP:0000006",
+    "monoallelic_X": "HP:0001417",
     "monoallelic_X_hemizygous": "HP:0001417",
     "monoallelic_Y_hemizygous": "HP:0001450",
     "monoallelic_X_heterozygous": "HP:0001417",
