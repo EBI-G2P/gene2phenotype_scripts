@@ -39,12 +39,78 @@ submitter_name = "G2P"
 gencc_export_url = (
     "https://thegencc.org/download/action/submissions-export-xlsx?format=new"
 )
+SNAPSHOT_FILENAME = "G2P_disease_ids_snapshot.tsv"
 
 
 def normalize_disease_id(disease_id: Optional[str]) -> str:
     """Use the same disease CURIE format for comparison and submission."""
     disease_id = (disease_id or "").strip()
     return "OMIM:" + disease_id if disease_id.isdigit() else disease_id
+
+
+def normalize_snapshot_row(row: dict, line_number: int) -> dict[str, str]:
+    """Validate a snapshot row and normalize its disease IDs."""
+    columns = ("g2p_id", "omim_id", "mondo_id")
+    if None in row or any(row.get(column) is None for column in columns):
+        raise ValueError(f"Malformed snapshot row {line_number}")
+    normalized = {
+        "g2p_id": row["g2p_id"].strip(),
+        "omim_id": normalize_disease_id(row["omim_id"]),
+        "mondo_id": normalize_disease_id(row["mondo_id"]),
+    }
+    if not re.fullmatch(r"G2P[0-9]+", normalized["g2p_id"]):
+        raise ValueError(f"Invalid G2P ID on snapshot row {line_number}")
+    for column, prefix in (("omim_id", "OMIM"), ("mondo_id", "MONDO")):
+        value = normalized[column]
+        if value and not re.fullmatch(rf"{prefix}:[0-9]+", value):
+            raise ValueError(f"Invalid {column} '{value}' on snapshot row {line_number}")
+    return normalized
+
+
+def read_disease_snapshot(snapshot_file: Path) -> dict[str, dict[str, str]]:
+    """Read a TSV snapshot keyed by G2P ID; reject ambiguous or malformed data."""
+    snapshot = {}
+    with open(snapshot_file, encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t", strict=True)
+        columns = reader.fieldnames or []
+        if not {"g2p_id", "omim_id", "mondo_id"}.issubset(columns):
+            raise ValueError("Expected TSV columns: g2p_id, omim_id, mondo_id")
+        if len(columns) != len(set(columns)):
+            raise ValueError("Duplicate snapshot column names")
+        for row in reader:
+            row = normalize_snapshot_row(row, reader.line_num)
+            g2p_id = row.pop("g2p_id")
+            if g2p_id in snapshot:
+                raise ValueError(f"Duplicate G2P ID '{g2p_id}' in snapshot")
+            snapshot[g2p_id] = row
+    return snapshot
+
+
+def write_disease_snapshot(records: list, output_dir: Path) -> Path:
+    """Save current G2P disease IDs before exceptions without overwriting a snapshot."""
+    rows = []
+    seen_ids = set()
+    for line_number, record in enumerate(records, start=2):
+        row = normalize_snapshot_row(
+            {
+                "g2p_id": record["g2p id"],
+                "omim_id": record["disease mim"] or "",
+                "mondo_id": record["disease MONDO"] or "",
+            },
+            line_number,
+        )
+        if row["g2p_id"] in seen_ids:
+            raise ValueError(f"Duplicate G2P ID '{row['g2p_id']}' in current G2P data")
+        seen_ids.add(row["g2p_id"])
+        rows.append(row)
+    output_file = output_dir / SNAPSHOT_FILENAME
+    with open(output_file, mode="x", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=("g2p_id", "omim_id", "mondo_id"), delimiter="\t"
+        )
+        writer.writeheader()
+        writer.writerows(sorted(rows, key=lambda row: row["g2p_id"]))
+    return output_file
 
 
 def get_submission_issue(record: dict, disease_id: str) -> Optional[str]:
@@ -298,6 +364,7 @@ def handle_existing_submission(
     output_file_issues: Path,
     output_file_deleted: Path,
     gencc_g2p_data: dict,
+    disease_snapshot: Optional[dict[str, dict[str, str]]] = None,
 ) -> Tuple[Path, Path, Path]:
     """
     Method to generate the files for a new submission to GenCC.
@@ -312,6 +379,7 @@ def handle_existing_submission(
         output_file_issues (Path): Output text file where the records with issues will be written into
         output_file_deleted (Path): Output text file where the records that have been deleted in G2P will be written into
         gencc_g2p_data (dict): Latest GenCC data keyed by G2P ID
+        disease_snapshot (dict, optional): G2P disease IDs saved for the last submission
     """
     records_to_submit = []
     records_to_update = []
@@ -333,6 +401,13 @@ def handle_existing_submission(
         g2p_mondo_id = normalize_disease_id(g2p_record["disease MONDO"])
         g2p_omim_id = normalize_disease_id(g2p_record["disease mim"])
         disease_override = None
+        previous_diseases = (
+            disease_snapshot.get(g2p_id) if disease_snapshot is not None else None
+        )
+        if gencc_row and disease_snapshot is not None and previous_diseases is None:
+            records_with_issues.append(
+                f"{g2p_id}\tMissing disease snapshot entry; using existing submission rules"
+            )
 
         # Check exceptions for the record
         if g2p_id in exceptions_dict:
@@ -355,6 +430,14 @@ def handle_existing_submission(
         )
         if disease_override:
             disease_id = disease_override
+        elif (
+            previous_diseases is not None
+            and old_disease_id.startswith("OMIM:")
+            and g2p_mondo_id
+            and g2p_mondo_id != normalize_disease_id(previous_diseases["mondo_id"])
+        ):
+            # An added or changed MONDO replaces an OMIM submission, unless overridden.
+            disease_id = g2p_mondo_id
         elif old_disease_id and old_disease_id in (g2p_omim_id, g2p_mondo_id):
             # Keep the submitted namespace when either G2P ID still matches.
             disease_id = old_disease_id
@@ -527,6 +610,15 @@ def main():
         type=Path,
         help="File with the list of exceptions to be considered when handling the submission",
     )
+    ap.add_argument(
+        "--snapshot_file",
+        type=Path,
+        help=(
+            "Optional G2P disease-ID snapshot from the last successful submission "
+            "(TSV columns: g2p_id, omim_id, mondo_id). Detects MONDO additions or "
+            "changes for records submitted with OMIM."
+        ),
+    )
     args = ap.parse_args()
 
     if args.exceptions_file and not os.path.isfile(args.exceptions_file):
@@ -535,10 +627,23 @@ def main():
             "expected an existing regular file"
         )
 
+    disease_snapshot = None
+    if args.snapshot_file:
+        try:
+            disease_snapshot = read_disease_snapshot(args.snapshot_file)
+        except (OSError, UnicodeError, ValueError, csv.Error) as exc:
+            ap.error(f"Invalid snapshot file '{args.snapshot_file}': {exc}")
+
     db_config = read_from_config_file(args.config_file)
 
     # Prepare output directory
     gencc_dir = prepare_output_dir(args.path)
+    snapshot_file = gencc_dir / SNAPSHOT_FILENAME
+    if snapshot_file.exists():
+        ap.error(
+            f"Snapshot file '{snapshot_file}' already exists. "
+            "Choose a different output directory."
+        )
     # File to save records that cannot be submitted due to issues
     output_file_issues = gencc_dir / "records_with_issues.txt"
     # File to save records that are going to be submitted
@@ -596,6 +701,7 @@ def main():
                 output_file_issues,
                 output_file_deleted,
                 gencc_g2p_data,
+                disease_snapshot,
             )
         )
 
@@ -605,6 +711,12 @@ def main():
         convert_txt_to_excel(outfile_updated_records, final_output_file_updated)
         convert_txt_to_excel(outfile_deleted_records, final_output_file_deleted)
     print("Converting text file to Excel file... done")
+
+    try:
+        snapshot_file = write_disease_snapshot(g2p_data, gencc_dir)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Failed to write G2P disease-ID snapshot: {exc}")
+    print(f"\nG2P disease-ID snapshot saved to {snapshot_file}")
 
 
 if __name__ == "__main__":
