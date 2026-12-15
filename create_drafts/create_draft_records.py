@@ -5,6 +5,8 @@ import argparse
 import configparser
 import csv
 import io
+import hashlib
+from pathlib import Path
 import os.path
 import re
 import requests
@@ -22,16 +24,17 @@ creation.
 
 Supported sources:
 - clingen creates drafts from Gemini-enriched ClinGen JSON.
-- immuno creates drafts from an immunology workbook plus Gemini-enriched ClinGen JSON.
-- inhouse creates drafts from an in-house mined-publication CSV.
+- immune creates drafts from an immunology workbook plus Gemini-enriched ClinGen JSON.
+- g2p_internal creates one draft per association CSV in an input folder.
 
 Options:
-        --source             clingen, immuno or inhouse
-        --input_file         ClinGen JSON or inhouse CSV
+        --source             clingen, immune or g2p_internal
+        --input_file         ClinGen JSON for clingen or immune
+        --input_dir          Folder of association CSVs for g2p_internal
         --config             Config file with G2P API details
         --panel              G2P panel name e.g. "Ear disorders"
         --clingen_panel      Optional ClinGen panel filter when --source is clingen
-        --immuno_file        Immunology workbook when --source is immuno
+        --immune_file        Immunology workbook when --source is immune
         --genes_to_include   Optional gene-symbol allowlist, one gene per line
         --output_file        Optional JSON output file; if set, drafts are not inserted into the API
 
@@ -43,20 +46,20 @@ Example ClinGen usage:
         --clingen_panel "Hearing Loss Gene Curation Expert Panel" \
         --input_file clingen_extracted_data_2026-09-25_gemini.json
 
-Example Immuno usage:
+Example Immune usage:
     python create_draft_records.py \
         --config config.ini \
-        --source immuno \
+        --source immune \
         --panel "Immunological disorders" \
         --input_file clingen_extracted_data_2026-09-25_gemini.json \
-        --immuno_file immuno_panel.xlsx
+        --immune_file immune_panel.xlsx
 
-Example inhouse usage:
+Example g2p_internal usage:
     python create_draft_records.py \
         --config config.ini \
-        --source inhouse \
+        --source g2p_internal \
         --panel "Cardiac disorders" \
-        --input_file mined_publications.csv
+        --input_dir association_csvs
 """
 
 valid_mechanisms = [
@@ -75,6 +78,13 @@ allelic_requirement_mapping = {
 }
 
 MAX_SESSION_NAME_LENGTH = 100
+REQUIRED_G2P_INTERNAL_COLUMNS = {"pmid", "gene_text", "disease_text"}
+G2P_INTERNAL_VARIANT_FIELDS = (
+    "variant_text",
+    "observed_genotype_text",
+    "variant_origin_text",
+    "variant_consequence_text",
+)
 REQUIRED_GEMINI_CLINGEN_FIELDS = {
     "pmids",
     "disease_id",
@@ -608,9 +618,223 @@ def prepare_clingen_draft_records(
             )
 
 
-def prepare_draft_records_pipeline(
-    input_file: str,
-    g2p_to_pmids: dict,
+def read_g2p_internal_json_array(record: dict, column: str, item_type: type) -> list:
+    """Decode an optional extraction column, validating its array elements."""
+    raw = record.get(column, "")
+    try:
+        values = json.loads(raw) if raw.strip() else []
+    except json.JSONDecodeError as error:
+        raise ValueError(f"invalid {column}: {error}") from error
+    if not isinstance(values, list) or any(
+        not isinstance(value, item_type) for value in values
+    ):
+        expected = "objects" if item_type is dict else "strings"
+        raise ValueError(f"{column} must be a JSON array of {expected}")
+    return values
+
+
+def read_g2p_internal_inputs(input_dir: str, genes_to_include: str | None = None) -> list:
+    """Validate all input CSVs before any drafts are inserted."""
+    directory = Path(input_dir)
+    if not directory.is_dir():
+        raise ValueError(f"Invalid g2p_internal input directory '{input_dir}'")
+    input_files = sorted(
+        path for path in directory.iterdir()
+        if path.is_file() and path.suffix.lower() == ".csv"
+    )
+    if not input_files:
+        raise ValueError(f"No CSV files found in '{input_dir}'")
+    genes_to_keep = (
+        {gene.casefold() for gene in read_genes_to_include(genes_to_include)}
+        if genes_to_include else None
+    )
+    inputs = []
+    for input_file in input_files:
+        records = []
+        with input_file.open(encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            headers = reader.fieldnames or []
+            missing = REQUIRED_G2P_INTERNAL_COLUMNS - set(headers)
+            if missing:
+                raise ValueError(
+                    f"{input_file.name}: missing mandatory columns: "
+                    + ", ".join(sorted(missing))
+                )
+            if len(headers) != len(set(headers)):
+                raise ValueError(f"{input_file.name}: duplicate column names")
+            for row_number, record in enumerate(reader, start=2):
+                try:
+                    if None in record or any(value is None for value in record.values()):
+                        raise ValueError("row does not match the CSV header")
+                    for column in REQUIRED_G2P_INTERNAL_COLUMNS:
+                        record[column] = record[column].strip()
+                    if not re.fullmatch(r"[0-9]+", record["pmid"]):
+                        raise ValueError("pmid must contain digits only")
+                    if not record["gene_text"]:
+                        raise ValueError("gene_text must not be empty")
+                    record["phenotypes"] = read_g2p_internal_json_array(
+                        record, "phenotype_texts_json", str
+                    )
+                    record["variant_observations"] = read_g2p_internal_json_array(
+                        record, "variant_observations_json", dict
+                    )
+                    for observation in record["variant_observations"]:
+                        if any(
+                            observation.get(field) is not None
+                            and not isinstance(observation[field], str)
+                            for field in G2P_INTERNAL_VARIANT_FIELDS
+                        ):
+                            raise ValueError("variant text fields must be strings or null")
+                except ValueError as error:
+                    raise ValueError(
+                        f"{input_file.name}, row {row_number}: {error}"
+                    ) from error
+                records.append(record)
+        if not records:
+            raise ValueError(f"{input_file.name}: no association rows")
+        genes = {record["gene_text"].casefold() for record in records}
+        if len(genes) != 1:
+            raise ValueError(
+                f"{input_file.name}: expected one gene per file; found "
+                + ", ".join(sorted({record["gene_text"] for record in records}))
+            )
+        if not any(record["disease_text"] for record in records):
+            raise ValueError(f"{input_file.name}: disease_text must not be empty in every row")
+        if genes_to_keep is None or genes & genes_to_keep:
+            inputs.append((input_file, records))
+    return inputs
+
+
+def build_g2p_internal_session_name(input_file: Path, gene: str, panel_name: str) -> str:
+    """Identify a file's draft across reruns without truncation collisions."""
+    identity = json.dumps([input_file.name, gene.casefold(), panel_name])
+    suffix = "_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    # Preserve existing session identities when the source label changes.
+    prefix = f"inhouse_{gene}_{input_file.stem}"
+    return prefix[:MAX_SESSION_NAME_LENGTH - len(suffix)] + suffix
+
+
+def format_g2p_internal_publication_comment(record: dict) -> str:
+    classification = record.get("screening_classification", "").strip()
+    publication_type = (
+        "This publication is not reporting cases"
+        if classification.casefold() in {"other", "uncertain"}
+        else classification or "not reported"
+    )
+    lines = [f"type: {publication_type}", ""]
+    for field in (
+        "disease_text", "genetic_disease_context_text", "original_contribution_text",
+        "allelic_requirement_text", "inheritance_mode_text", "number_of_individuals_text",
+    ):
+        lines.append(f"{field.removesuffix('_text')}: {record.get(field) or 'not reported'}")
+        if field in {"genetic_disease_context_text", "original_contribution_text"}:
+            lines.append("")
+    return "\n".join(lines)
+
+
+def build_g2p_internal_draft(
+    input_file: Path,
+    records: list,
+    panel_name: str,
+    source: str,
+    metadata: dict,
+) -> dict:
+    """Merge a single gene's associations, keeping extracted text for review."""
+    gene = records[0]["gene_text"]
+    diseases = list(dict.fromkeys(
+        record["disease_text"] for record in records if record["disease_text"]
+    ))
+    final_draft = {
+        "session_name": build_g2p_internal_session_name(input_file, gene, panel_name),
+        "locus": gene,
+        "panels": [panel_name],
+        "disease": {"disease_name": "", "cross_references": []},
+        "confidence": "",
+        "phenotypes": [],
+        "source_data": {
+            "name": source,
+            "disease": "; ".join(diseases),
+            "phenotypes": [],
+            "variant_information": "",
+            "publications": {},
+            "mechanism": "",
+            "mechanism_comment": "",
+            "mechanism_evidence": "",
+        },
+        "publications": [],
+        "allelic_requirement": "",
+        "cross_cutting_modifier": [],
+        "variant_types": [],
+        "variant_descriptions": [],
+        "variant_consequences": [],
+        "molecular_mechanism": {"name": "", "support": ""},
+        "mechanism_synopsis": [],
+        "mechanism_evidence": [],
+        "public_comment": "",
+        "private_comment": "",
+    }
+    records_by_pmid = {}
+    for record in records:
+        records_by_pmid.setdefault(record["pmid"], []).append(record)
+    variant_sections = []
+    for pmid, publication_records in records_by_pmid.items():
+        publication_data = metadata[pmid]
+        final_draft["publications"].append({
+            "pmid": pmid,
+            **{field: publication_data[field] for field in ("year", "title", "source", "authors")},
+            "comment": "",
+            "families": None,
+            "ancestries": "",
+            "consanguineous": "unknown",
+            "affectedIndividuals": None,
+        })
+        source_data = final_draft["source_data"]
+        comments = dict.fromkeys(
+            format_g2p_internal_publication_comment(record) for record in publication_records
+        )
+        source_data["publications"][pmid] = "\n\n".join(comments)
+        phenotypes = list(dict.fromkeys(
+            phenotype for record in publication_records for phenotype in record["phenotypes"]
+        ))
+        if phenotypes:
+            source_data["phenotypes"].append(f"PMID {pmid}: {'; '.join(phenotypes)}")
+        observations = []
+        for record in publication_records:
+            for observation in record["variant_observations"]:
+                variant = {
+                    field.removesuffix("_text"): observation.get(field)
+                    for field in G2P_INTERNAL_VARIANT_FIELDS
+                }
+                if variant not in observations:
+                    observations.append(variant)
+        if observations:
+            variant_sections.append(
+                f"PMID {pmid}\n" + json.dumps(observations, ensure_ascii=False, indent=2)
+            )
+    final_draft["source_data"]["variant_information"] = "\n\n".join(variant_sections)
+    mechanisms = []
+    mechanism_comments = []
+    mechanism_evidence = []
+    for record in records:
+        pmid = record["pmid"]
+        mechanism = record.get("molecular_mechanism_text", "")
+        evidence_type = record.get("mechanism_evidence_type", "")
+        if mechanism.strip() or evidence_type.strip():
+            mechanism_comments.append(f"PMID {pmid}\nOriginal disease: {record['disease_text']}")
+            if mechanism.strip():
+                mechanisms.append(f"PMID {pmid}: {mechanism}")
+            if evidence_type.strip():
+                mechanism_evidence.append(f"PMID {pmid}: {evidence_type}")
+    for field, values in (
+        ("mechanism", mechanisms), ("mechanism_comment", mechanism_comments),
+        ("mechanism_evidence", mechanism_evidence),
+    ):
+        final_draft["source_data"][field] = "\n\n".join(dict.fromkeys(values))
+    return final_draft
+
+
+def prepare_g2p_internal_draft_records(
+    inputs: list,
     panel_name: str,
     source: str,
     automatic_drafts: dict,
@@ -618,125 +842,25 @@ def prepare_draft_records_pipeline(
     cookies: requests.cookies.RequestsCookieJar,
     output_records: list | None = None,
 ) -> None:
-    """
-    Read the input csv file. This is the fake G2P file that was used by the pipeline.
-    """
-
-    with open(input_file) as fh:
-        data = csv.DictReader(fh)
-        for record in data:
-            final_draft = {}
-
-            final_draft["locus"] = record["gene symbol"]
-            final_draft["panels"] = [panel_name]
-            final_draft["public_comment"] = ""
-            final_draft["private_comment"] = ""
-            final_draft["cross_cutting_modifier"] = []
-            final_draft["variant_types"] = []
-            final_draft["variant_descriptions"] = []
-            final_draft["variant_consequences"] = []
-            final_draft["confidence"] = ""
-            final_draft["phenotypes"] = []
-            final_draft["allelic_requirement"] = record["allelic requirement"]
-
-            # Publications
-            final_draft["publications"] = []
-            if record["g2p id"] in g2p_to_pmids:
-                for pmid in g2p_to_pmids[record["g2p id"]]:
-                    publication_data = fetch_pmid_info(api_url, pmid)
-                    final_draft["publications"].append(
-                        {
-                            "pmid": pmid,
-                            "year": publication_data["year"],
-                            "title": publication_data["title"],
-                            "source": publication_data["source"],
-                            "authors": publication_data["authors"],
-                            "comment": "",
-                            "families": None,
-                            "ancestries": "",
-                            "consanguineous": "unknown",
-                            "affectedIndividuals": None,
-                        }
-                    )
-
-            # Mechanism
-            final_draft["molecular_mechanism"] = {
-                "name": "",
-                "support": "",
-            }
-            final_draft["mechanism_synopsis"] = []
-            # Mechanism evidence
-            final_draft["mechanism_evidence"] = []
-
-            # Disease
-            final_draft["disease"] = {
-                "disease_name": record["disease"],
-                "cross_references": [],
-            }
-
-            # Build the session name using gene, allelic requirement and disease to check for duplicates before inserting the draft
-            final_draft["session_name"] = build_session_name(
-                record["gene symbol"],
-                record["allelic requirement"],
-                final_draft["disease"]["disease_name"],
-            )
-
-            # Check if the draft already exists based on the session name
-            if final_draft["session_name"] in automatic_drafts:
-                print(
-                    f"Draft record for session '{final_draft['session_name']}' already exists. Skipping insertion."
-                )
-                continue
-
-            final_draft["source_data"] = {"name": source}
-
-            if not final_draft["publications"]:
-                print(f"No publications found for {record['gene symbol']}.")
-                continue
-
-            # ### TO REMOVE ###
-            # if record['gene symbol'] == "CRYAB":
-            #     continue
-
-            print(f"Creating draft for {record['gene symbol']}")
-
-            # Call G2P API to insert the curation draft
-            handle_draft_record(
-                final_draft,
-                api_url,
-                cookies,
-                output_records,
-            )
-
-
-def prepare_publications_pipeline(pipeline_file):
-    """
-    Read the output file generated by the mined pipeline and build a dictionary of G2P IDs to PMIDs.
-    """
-    g2p_to_pmids = {}
-
-    with open(pipeline_file) as fh:
-        data = csv.DictReader(fh)
-        for record in data:
-            pmid = record["PMID"]
-            g2p_id = record["G2P_IDs"]
-
-            if "gemini_relevance_label" in record:
-                score = record["gemini_relevance_label"]
-
-                if score != "high":
-                    continue
-
-            if g2p_id not in g2p_to_pmids:
-                g2p_to_pmids[g2p_id] = []
-            g2p_to_pmids[g2p_id].append(pmid)
-
-    return g2p_to_pmids
+    metadata = {}
+    existing_sessions = set(automatic_drafts)
+    for input_file, records in inputs:
+        session_name = build_g2p_internal_session_name(input_file, records[0]["gene_text"], panel_name)
+        if session_name in existing_sessions:
+            print(f"Draft record for session '{session_name}' already exists. Skipping.")
+            continue
+        for pmid in dict.fromkeys(record["pmid"] for record in records):
+            if pmid not in metadata:
+                metadata[pmid] = fetch_pmid_info(api_url, pmid)
+        final_draft = build_g2p_internal_draft(input_file, records, panel_name, source, metadata)
+        handle_draft_record(final_draft, api_url, cookies, output_records)
+        existing_sessions.add(session_name)
+        print(f"Prepared draft for {final_draft['locus']} from {input_file.name}")
 
 
 def prepare_draft_records_immuno(
     input_file: str,
-    immuno_file: str,
+    immune_file: str,
     panel_name: str,
     source: str,
     automatic_drafts: dict,
@@ -745,7 +869,7 @@ def prepare_draft_records_immuno(
     output_records: list | None = None,
 ) -> None:
     """
-    Read the input file from the immuno panel to build the draft records.
+    Read the input file from the immune panel to build the draft records.
     It also attaches ClinGen data to the draft record if the gene is present in
     the ClinGen input file.
     """
@@ -763,17 +887,17 @@ def prepare_draft_records_immuno(
         "DN": "dominant negative",
     }
 
-    if not os.path.isfile(immuno_file):
-        sys.exit(f"Invalid immuno file '{immuno_file}'")
+    if not os.path.isfile(immune_file):
+        sys.exit(f"Invalid immune file '{immune_file}'")
 
-    workbook = openpyxl.load_workbook(immuno_file, read_only=True, data_only=True)
+    workbook = openpyxl.load_workbook(immune_file, read_only=True, data_only=True)
     worksheet = workbook[workbook.sheetnames[0]]
 
     rows = worksheet.iter_rows(values_only=True)
     try:
         raw_headers = next(rows)
     except StopIteration:
-        sys.exit(f"Immuno file '{immuno_file}' is empty")
+        sys.exit(f"Immune file '{immune_file}' is empty")
 
     headers = normalize_excel_headers(raw_headers)
     immuno_records = []
@@ -873,7 +997,7 @@ def prepare_draft_records_immuno(
         else:
             if count_gene_symbols[immuno_record["gene_symbol"]] > 1:
                 print(
-                    f"WARNING: Multiple immuno rows for gene: {immuno_record['gene_symbol']}"
+                    f"WARNING: Multiple immune rows for gene: {immuno_record['gene_symbol']}"
                 )
 
             ar = allelic_requirement_mapping.get(
@@ -1033,18 +1157,22 @@ def main():
     parser.add_argument(
         "--source",
         required=True,
-        choices=["clingen", "immuno", "inhouse"],
-        help="Draft source: clingen, immuno, or inhouse",
+        choices=["clingen", "immune", "g2p_internal"],
+        help="Draft source: clingen, immune, or g2p_internal",
     )
-    parser.add_argument(
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
         "--input_file",
-        required=True,
-        help="Source-specific input file: ClinGen JSON, or inhouse CSV. For immuno this is the ClinGen JSON.",
+        help="Gemini-enriched ClinGen JSON for clingen or immune",
+    )
+    inputs.add_argument(
+        "--input_dir",
+        help="Folder of association CSVs for g2p_internal; one gene and one draft per file",
     )
     parser.add_argument(
-        "--immuno_file",
+        "--immune_file",
         required=False,
-        help="Required when --source is immuno. Immunology workbook (xlsx).",
+        help="Required when --source is immune. Immunology workbook (xlsx).",
     )
     parser.add_argument(
         "--clingen_panel",
@@ -1070,18 +1198,30 @@ def main():
     args = parser.parse_args()
 
     input_file = args.input_file
+    input_dir = args.input_dir
     source = args.source
     panel_name = args.panel
     output_file = args.output_file
-    immuno_file = args.immuno_file
+    immune_file = args.immune_file
     clingen_panel = args.clingen_panel
     genes_to_include = args.genes_to_include
     normalized_source = source.lower()
 
-    if normalized_source == "immuno" and not immuno_file:
-        sys.exit("ERROR: --immuno_file is required when --source is immuno")
-    if normalized_source != "immuno" and immuno_file:
-        sys.exit("ERROR: --immuno_file can only be used when --source is immuno")
+    if normalized_source == "immune" and not immune_file:
+        sys.exit("ERROR: --immune_file is required when --source is immune")
+    if normalized_source != "immune" and immune_file:
+        sys.exit("ERROR: --immune_file can only be used when --source is immune")
+
+    g2p_internal_inputs = None
+    if normalized_source == "g2p_internal":
+        if not input_dir:
+            parser.error("--input_dir is required when --source is g2p_internal")
+        try:
+            g2p_internal_inputs = read_g2p_internal_inputs(input_dir, genes_to_include)
+        except (OSError, UnicodeError, csv.Error, ValueError) as error:
+            parser.error(str(error))
+    elif not input_file:
+        parser.error("--input_file is required when --source is clingen or immune")
 
     # Load the config file
     config = configparser.ConfigParser()
@@ -1096,7 +1236,7 @@ def main():
         api_username = api["api_username"]
         api_password = api["api_password"]
 
-    if not os.path.isfile(input_file):
+    if input_file and not os.path.isfile(input_file):
         sys.exit(f"Invalid input file '{input_file}'")
 
     cookies = login(api_username, api_password, api_url)
@@ -1105,15 +1245,10 @@ def main():
     automatic_drafts = get_all_automatic_drafts(api_url, cookies)
     output_records = [] if output_file else None
 
-    if normalized_source == "inhouse":
-        # Prepare the publications
-        # Read the output file generated by the pipeline
-        print(f"Preparing drafts from inhouse file: {input_file}...")
-        g2p_to_pmids = prepare_publications_pipeline(input_file)
-
-        prepare_draft_records_pipeline(
-            input_file,
-            g2p_to_pmids,
+    if normalized_source == "g2p_internal":
+        print(f"Preparing drafts from g2p_internal directory: {input_dir}...")
+        prepare_g2p_internal_draft_records(
+            g2p_internal_inputs,
             panel_name,
             normalized_source,
             automatic_drafts,
@@ -1121,13 +1256,13 @@ def main():
             cookies,
             output_records,
         )
-        print(f"Preparing drafts from inhouse file: {input_file}... done")
-    elif normalized_source == "immuno":
-        # Prepare the immuno panel genes
-        print(f"Preparing drafts from immuno file: {immuno_file}...")
+        print(f"Preparing drafts from g2p_internal directory: {input_dir}... done")
+    elif normalized_source == "immune":
+        # Prepare the immune panel genes
+        print(f"Preparing drafts from immune file: {immune_file}...")
         prepare_draft_records_immuno(
             input_file,
-            immuno_file,
+            immune_file,
             panel_name,
             normalized_source,
             automatic_drafts,
@@ -1135,7 +1270,7 @@ def main():
             cookies,
             output_records,
         )
-        print(f"Preparing drafts from immuno file: {immuno_file}... done")
+        print(f"Preparing drafts from immune file: {immune_file}... done")
     else:
         clingen_panel_message = (
             f"ClinGen panel: {clingen_panel}" if clingen_panel else "all ClinGen panels"
