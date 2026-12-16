@@ -69,18 +69,19 @@ Creates automatic draft records in G2P.
 Supported sources:
 
 - `clingen`: creates drafts from Gemini-enriched ClinGen JSON.
-- `immuno`: creates drafts from an immunology workbook plus Gemini-enriched ClinGen JSON.
-- `inhouse`: creates drafts from an in-house mined-publication CSV.
+- `immune`: creates drafts from an immunology workbook plus Gemini-enriched ClinGen JSON.
+- `g2p_internal`: creates one draft per association CSV in an input folder.
 
 Options:
 
-- `--source`: Required. One of `clingen`, `immuno`, or `inhouse`.
-- `--input_file`: Required. ClinGen JSON for `clingen` and `immuno`, or in-house CSV for `inhouse`.
+- `--source`: Required. One of `clingen`, `immune`, or `g2p_internal`.
+- `--input_file`: Required for `clingen` and `immune`. Gemini-enriched ClinGen JSON.
+- `--input_dir`: Required for `g2p_internal`. Folder containing association CSV files. Cannot be combined with `--input_file`.
 - `--config`: Required. Config file with G2P API details.
 - `--panel`: Required. G2P panel name, for example `"Ear disorders"`.
 - `--clingen_panel`: Optional ClinGen panel filter when `--source clingen`.
-- `--immuno_file`: Required when `--source immuno`. Immunology workbook in xlsx format.
-- `--genes_to_include`: Optional gene-symbol allowlist, one gene per line.
+- `--immune_file`: Required when `--source immune`. Immunology workbook in xlsx format.
+- `--genes_to_include`: Optional gene-symbol allowlist, one gene per line, for `clingen` and `g2p_internal`.
 - `--output_file`: Optional JSON output file. If set, drafts are written to this file instead of inserted into the API.
 
 Example ClinGen usage:
@@ -94,15 +95,15 @@ python create_draft_records.py \
     --input_file clingen_extracted_data_2026-09-25_gemini.json
 ```
 
-Example Immuno usage:
+Example Immune usage:
 
 ```bash
 python create_draft_records.py \
     --config config.ini \
-    --source immuno \
+    --source immune \
     --panel "Immunological disorders" \
     --input_file clingen_extracted_data_2026-09-25_gemini.json \
-    --immuno_file immuno_panel.xlsx
+    --immune_file immune_panel.xlsx
 ```
 
 Example in-house usage:
@@ -110,12 +111,13 @@ Example in-house usage:
 ```bash
 python create_draft_records.py \
     --config config.ini \
-    --source inhouse \
+    --source g2p_internal \
     --panel "Cardiac disorders" \
-    --input_file mined_publications.csv
+    --input_dir association_csvs \
+    --output_file g2p_internal_drafts_to_review.json
 ```
 
-Use `--output_file` to inspect generated draft payloads before inserting them:
+Use `--output_file` to inspect generated draft records before inserting them:
 
 ```bash
 python create_draft_records.py \
