@@ -730,6 +730,27 @@ def format_g2p_internal_publication_comment(record: dict) -> str:
     return "\n".join(lines)
 
 
+def merge_g2p_internal_publication_comments(records: list) -> str:
+    """Merge diseases only when the remaining displayed source fields match."""
+    groups = {}
+    for record in records:
+        # Use the formatter so grouping follows the fields and defaults shown
+        # to curators, while excluding the disease from the comparison.
+        shared_comment = format_g2p_internal_publication_comment(
+            {**record, "disease_text": ""}
+        )
+        groups.setdefault(shared_comment, []).append(record)
+    comments = []
+    for group in groups.values():
+        diseases = dict.fromkeys(
+            record["disease_text"] for record in group if record["disease_text"]
+        )
+        comments.append(format_g2p_internal_publication_comment(
+            {**group[0], "disease_text": "; ".join(diseases)}
+        ))
+    return "\n\n".join(comments)
+
+
 def build_g2p_internal_draft(
     records: list,
     panel_name: str,
@@ -787,10 +808,9 @@ def build_g2p_internal_draft(
             "affectedIndividuals": None,
         })
         source_data = final_draft["source_data"]
-        comments = dict.fromkeys(
-            format_g2p_internal_publication_comment(record) for record in publication_records
+        source_data["publications"][pmid] = merge_g2p_internal_publication_comments(
+            publication_records
         )
-        source_data["publications"][pmid] = "\n\n".join(comments)
         phenotypes = list(dict.fromkeys(
             phenotype for record in publication_records for phenotype in record["phenotypes"]
         ))
