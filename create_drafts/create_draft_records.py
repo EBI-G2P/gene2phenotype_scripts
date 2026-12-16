@@ -5,7 +5,6 @@ import argparse
 import configparser
 import csv
 import io
-import hashlib
 from pathlib import Path
 import os.path
 import re
@@ -705,13 +704,12 @@ def read_g2p_internal_inputs(input_dir: str, genes_to_include: str | None = None
     return inputs
 
 
-def build_g2p_internal_session_name(input_file: Path, gene: str, panel_name: str) -> str:
-    """Identify a file's draft across reruns without truncation collisions."""
-    identity = json.dumps([input_file.name, gene.casefold(), panel_name])
-    suffix = "_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-    # Preserve existing session identities when the source label changes.
-    prefix = f"inhouse_{gene}_{input_file.stem}"
-    return prefix[:MAX_SESSION_NAME_LENGTH - len(suffix)] + suffix
+def build_g2p_internal_session_name(gene: str, number: int, source: str) -> str:
+    """Name a gene's numbered draft using the current source label."""
+    session_name = f"{gene}_draft{number}_{source}"
+    if len(session_name) > MAX_SESSION_NAME_LENGTH:
+        raise ValueError(f"Session name exceeds {MAX_SESSION_NAME_LENGTH} characters: {session_name}")
+    return session_name
 
 
 def format_g2p_internal_publication_comment(record: dict) -> str:
@@ -733,11 +731,11 @@ def format_g2p_internal_publication_comment(record: dict) -> str:
 
 
 def build_g2p_internal_draft(
-    input_file: Path,
     records: list,
     panel_name: str,
     source: str,
     metadata: dict,
+    session_number: int = 1,
 ) -> dict:
     """Merge a single gene's associations, keeping extracted text for review."""
     gene = records[0]["gene_text"]
@@ -745,7 +743,7 @@ def build_g2p_internal_draft(
         record["disease_text"] for record in records if record["disease_text"]
     ))
     final_draft = {
-        "session_name": build_g2p_internal_session_name(input_file, gene, panel_name),
+        "session_name": build_g2p_internal_session_name(gene, session_number, source),
         "locus": gene,
         "panels": [panel_name],
         "disease": {"disease_name": "", "cross_references": []},
@@ -844,15 +842,24 @@ def prepare_g2p_internal_draft_records(
 ) -> None:
     metadata = {}
     existing_sessions = set(automatic_drafts)
+    gene_counts = {}
+    processed_inputs = set()
     for input_file, records in inputs:
-        session_name = build_g2p_internal_session_name(input_file, records[0]["gene_text"], panel_name)
+        if input_file in processed_inputs:
+            continue
+        processed_inputs.add(input_file)
+        gene = records[0]["gene_text"]
+        gene_key = gene.casefold()
+        gene_counts[gene_key] = gene_counts.get(gene_key, 0) + 1
+        session_number = gene_counts[gene_key]
+        session_name = build_g2p_internal_session_name(gene, session_number, source)
         if session_name in existing_sessions:
             print(f"Draft record for session '{session_name}' already exists. Skipping.")
             continue
         for pmid in dict.fromkeys(record["pmid"] for record in records):
             if pmid not in metadata:
                 metadata[pmid] = fetch_pmid_info(api_url, pmid)
-        final_draft = build_g2p_internal_draft(input_file, records, panel_name, source, metadata)
+        final_draft = build_g2p_internal_draft(records, panel_name, source, metadata, session_number)
         handle_draft_record(final_draft, api_url, cookies, output_records)
         existing_sessions.add(session_name)
         print(f"Prepared draft for {final_draft['locus']} from {input_file.name}")
